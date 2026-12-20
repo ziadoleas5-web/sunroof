@@ -17,12 +17,16 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Revisar herramientas
+        run: |
+          java -version
+          echo "SDK de Android: $ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms" || true
       - name: Construir
-        run: gradle assembleRelease --stacktrace
+        run: gradle assembleRelease --no-daemon --stacktrace
       - name: Nombre del APK
         run: cp app/build/outputs/apk/release/app-release.apk Sunroof.apk
       - name: Publicar versión para descargar

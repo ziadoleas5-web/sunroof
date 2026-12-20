@@ -18,12 +18,24 @@ public class LockService extends Service {
     private final BroadcastReceiver screenOff = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             if (!new Prefs(c).enabled()) return;
+            preload(c);
             Intent lock = new Intent(c, LockActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION
                             | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
             try { c.startActivity(lock); } catch (Exception ignored) { }
         }
     };
+
+    /** Deja la pantalla de bloqueo calculada en memoria, para que aparezca al instante. */
+    static void preload(Context c) {
+        new Thread(() -> {
+            try {
+                android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+                ((android.view.WindowManager) c.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
+                LockRenderer.shared(c).ensure(dm.widthPixels, dm.heightPixels);
+            } catch (Throwable ignored) { }
+        }).start();
+    }
 
     public static void start(Context c) {
         c.startForegroundService(new Intent(c, LockService.class));
@@ -53,6 +65,7 @@ public class LockService extends Service {
         startForeground(1, n);
 
         registerReceiver(screenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF));
+        preload(this);
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) { return START_STICKY; }

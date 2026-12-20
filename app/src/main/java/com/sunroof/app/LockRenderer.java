@@ -27,12 +27,19 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Dibuja la pantalla de bloqueo por capas (fondo, reloj, recorte, widgets),
- * para poder moverlas con el giroscopio sin volver a calcular el cristal.
+ * Dibuja la pantalla de bloqueo por capas ya preparadas (fondo, reloj, recorte, widgets),
+ * así cada fotograma solo pega imágenes: rápido y sin calentar el teléfono.
  * Medidas en "puntos" de una pantalla de 360 de ancho, como en el simulador.
  */
 public class LockRenderer {
     public static final float PAR_ZOOM = 1.09f;
+
+    // Una sola copia para la pantalla de bloqueo y el editor: queda lista en memoria.
+    private static LockRenderer shared;
+    public static synchronized LockRenderer shared(Context c) {
+        if (shared == null) shared = new LockRenderer(c.getApplicationContext());
+        return shared;
+    }
 
     private final Context ctx;
     private final Prefs prefs;
@@ -40,24 +47,30 @@ public class LockRenderer {
     public float u;
 
     // capas
-    private Bitmap bg, cut, sceneBlur, bubbleBlur, clockN, clockD;
-    private int clockLeft, clockTop;
+    private Bitmap bg, cut, sceneBlur, bubbleBlur, clockN, clockD, chrome;
+    private int clockLeft, clockTop, chromeTop;
     public float clockBottomPx;
-    private String builtKey = "";
+    private String builtKey = "", chromeKey = "";
     private long builtImgVer = -1;
     private int builtW = -1, builtH = -1;
     private float builtBright = -1;
+    /** Mientras arrastras un control en el editor: reloj rápido, sin cristal. */
+    public boolean fast = false;
 
     // color medio del fondo
     public int avgR = 200, avgG = 170, avgB = 140;
     public float avgLum = .65f;
 
     // datos de los widgets
-    public int battery = -1;
-    public boolean charging;
-    public int earbuds = -1;
-    public String earbudsName = "Mis audífonos";
-    public boolean torch;
+    public volatile int battery = -1;
+    public volatile boolean charging;
+    public volatile int earbuds = -1;
+    public volatile String earbudsName = "Mis audífonos";
+    public volatile boolean torch;
+    /** Xiaomi ya te reconoció (cara o huella): se muestra el candado abierto. */
+    public volatile boolean unlockedHint;
+
+    private String dateCacheKey = "", dateCache = "";
 
     public LockRenderer(Context c) {
         ctx = c;
@@ -89,17 +102,20 @@ public class LockRenderer {
     }
 
     public String timeText() {
-        Date d = new Date();
         boolean h24 = DateFormat.is24HourFormat(ctx);
-        return new SimpleDateFormat(h24 ? "H:mm" : "h:mm", Locale.getDefault()).format(d);
+        return new SimpleDateFormat(h24 ? "H:mm" : "h:mm", Locale.getDefault()).format(new Date());
     }
 
     public String dateText() {
+        String key = timeText() + battery + prefs.dateMode();
+        if (key.equals(dateCacheKey)) return dateCache;
         String t = new SimpleDateFormat("EEE d 'de' MMM", new Locale("es")).format(new Date()).replace(".", "");
         t = t.substring(0, 1).toUpperCase(Locale.ROOT) + t.substring(1);
         String m = prefs.dateMode();
         if ("bateria".equals(m) && battery >= 0) t += "  ·  " + battery + "%";
         if ("alarma".equals(m)) { String a = nextAlarm(); if (a != null) t += "  ·  " + a; }
+        dateCacheKey = key;
+        dateCache = t;
         return t;
     }
 
@@ -112,26 +128,31 @@ public class LockRenderer {
     }
 
     // ---------- construcción de capas ----------
-    /** Vuelve a preparar lo que haga falta. Barato si nada cambió. */
-    public void ensure(int w, int h) {
+    /** Prepara lo que haga falta. Casi gratis si nada cambió. */
+    public synchronized void ensure(int w, int h) {
         if (w <= 0 || h <= 0) return;
         boolean sizeChanged = w != builtW || h != builtH;
         if (sizeChanged || prefs.imgVersion() != builtImgVer || bg == null || prefs.bright() != builtBright) {
             W = w; H = h; u = w / 360f;
             builtW = w; builtH = h; builtImgVer = prefs.imgVersion(); builtBright = prefs.bright();
             loadImages();
-            builtKey = "";
+            builtKey = ""; chromeKey = "";
         }
         String key = timeText() + "|" + prefs.font() + "|" + prefs.weight() + "|" + prefs.look() + "|" + prefs.color()
-                + "|" + prefs.stretch() + "|" + prefs.bright();
+                + "|" + prefs.stretch() + "|" + fast;
         if (!key.equals(builtKey)) { builtKey = key; buildClock(); }
+        String ck = timeText() + "|" + battery + "|" + charging + "|" + torch + "|" + earbuds + "|" + earbudsName + "|"
+                + String.join(",", prefs.widgets()) + "|" + prefs.btn() + "|" + prefs.left() + "|" + prefs.right();
+        if (!ck.equals(chromeKey)) { chromeKey = ck; buildChrome(); }
     }
 
-    public void invalidateAll() { builtImgVer = -1; builtKey = ""; }
+    public synchronized void invalidateAll() { builtImgVer = -1; builtKey = ""; chromeKey = ""; }
+    public synchronized void invalidateClock() { builtKey = ""; chromeKey = ""; }
 
     private void loadImages() {
         int bw = Math.round(W * PAR_ZOOM), bh = Math.round(H * PAR_ZOOM);
         Bitmap src = decode(prefs.bgFile(), bw);
+        if (bg != null) bg.recycle();
         bg = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(bg);
         if (src != null) { coverInto(c, src, bw, bh); src.recycle(); }
@@ -139,6 +160,7 @@ public class LockRenderer {
         float dark = (1 - prefs.bright()) * 0.8f;
         if (dark > 0) c.drawColor(Color.argb(Math.round(dark * 255), 0, 0, 0));
 
+        if (cut != null) cut.recycle();
         cut = null;
         Bitmap cs = decode(prefs.cutFile(), bw);
         if (cs != null) {
@@ -154,7 +176,6 @@ public class LockRenderer {
             }
         }
 
-        // color medio
         Bitmap one = Bitmap.createScaledBitmap(bg, 1, 1, true);
         int px = one.getPixel(0, 0);
         avgR = Color.red(px); avgG = Color.green(px); avgB = Color.blue(px);
@@ -164,7 +185,7 @@ public class LockRenderer {
         bubbleBlur = Blur.small(bg, 8, 4);
     }
 
-    /** Fondo de pantalla muy difuminado, para la pantalla de la cara. */
+    /** Fondo de pantalla muy difuminado (pantalla de Face ID y centro de notificaciones). */
     public Bitmap faceBackground() {
         if (bg == null) return null;
         Bitmap b = Blur.small(bg, 12, 6);
@@ -230,7 +251,7 @@ public class LockRenderer {
             if (f.wide != 1f) sx = Math.min(k * f.wide, maxW / bw);
             sy = k * prefs.stretch();
         }
-        int pad = Math.round(12 * u);
+        int pad = Math.round(14 * u);
         int mw = Math.round(bw * sx) + pad * 2, mh = Math.round(bh * sy) + pad * 2;
         float topPx = CLOCK_TOP * u + (f.tall ? 0 : (clockH() * u - bh * sy) / 2f);
         clockLeft = Math.round(W / 2f - bw * sx / 2f) - pad;
@@ -239,9 +260,19 @@ public class LockRenderer {
 
         Bitmap mask = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888);
         Canvas mc = new Canvas(mask);
+        mc.save();
         mc.translate(pad - r.left * sx, pad - r.top * sy);
         mc.scale(sx, sy);
         mc.drawText(text, 0, 0, p);
+        mc.restore();
+
+        // más fino o más gordo de lo que permite la fuente
+        int extra = Fonts.extra(prefs.font(), prefs.weight());
+        if (extra != 0) {
+            float rad = Math.abs(extra) / 1000f * .035f * Math.min(mh, Math.round(bw * sx) * 1.2f);
+            rad = Math.max(.6f, rad);
+            if (extra > 0) dilate(mask, rad); else erode(mask, rad);
+        }
 
         int col = clockColor();
         boolean white = (col & 0xFFFFFF) == 0xFFFFFF;
@@ -251,7 +282,13 @@ public class LockRenderer {
         clockD = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888);
         Canvas cn = new Canvas(clockN), cd = new Canvas(clockD);
 
-        // sombra suave
+        if (fast) { // vista rápida mientras arrastras
+            draw(cn, tint(mask, "solido".equals(prefs.look()) ? col : Color.WHITE), .85f);
+            draw(cd, tint(mask, col), .3f);
+            mask.recycle();
+            return;
+        }
+
         Paint sh = new Paint(Paint.ANTI_ALIAS_FLAG);
         sh.setMaskFilter(new BlurMaskFilter(12 * u, BlurMaskFilter.Blur.NORMAL));
         sh.setColor(Color.argb(45, 0, 0, 0));
@@ -262,10 +299,9 @@ public class LockRenderer {
             draw(cn, tint(mask, col), prefs.color() == Prefs.COLOR_AUTO ? .82f : 1f);
             draw(cd, tint(ring(mask, .9f * u), col), .6f);
         } else {
-            // cristal: el fondo aumentado y desenfocado, visto a través de los números
             Bitmap body = Bitmap.createBitmap(mw, mh, Bitmap.Config.ARGB_8888);
             Canvas bc = new Canvas(body);
-            float cx = W / 2f - clockLeft, cy = (clockTop + mh / 2f) - clockTop, z = 1.07f;
+            float cx = W / 2f - clockLeft, cy = mh / 2f, z = 1.07f;
             Matrix m = new Matrix();
             float s = (float) W * PAR_ZOOM / sceneBlur.getWidth();
             m.setScale(s, s);
@@ -290,12 +326,35 @@ public class LockRenderer {
             draw(cn, tint(shifted(mask, 1.1f * u, 1.8f * u), Color.WHITE), .95f);
             draw(cn, tint(shifted(mask, -0.9f * u, -1.5f * u), white ? 0xFFD9C6A6 : col), .8f);
             draw(cn, tint(ring(mask, .7f * u), Color.WHITE), .4f);
-            body.recycle();
             draw(cd, tint(ring(mask, .9f * u), col), .7f);
             draw(cd, tint(mask, col), .08f);
         }
         alpha.recycle();
         mask.recycle();
+    }
+
+    /** Engorda la forma: la pinta movida en todas direcciones. */
+    private static void dilate(Bitmap mask, float r) {
+        Bitmap copy = mask.copy(Bitmap.Config.ARGB_8888, false);
+        Canvas c = new Canvas(mask);
+        for (int i = 0; i < 16; i++) {
+            double a = i / 16.0 * Math.PI * 2;
+            c.drawBitmap(copy, (float) (Math.cos(a) * r), (float) (Math.sin(a) * r), null);
+        }
+        copy.recycle();
+    }
+
+    /** Adelgaza la forma: se queda solo lo que está en todas las copias movidas. */
+    private static void erode(Bitmap mask, float r) {
+        Bitmap copy = mask.copy(Bitmap.Config.ARGB_8888, false);
+        Canvas c = new Canvas(mask);
+        Paint in = new Paint();
+        in.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
+        for (int i = 0; i < 16; i++) {
+            double a = i / 16.0 * Math.PI * 2;
+            c.drawBitmap(copy, (float) (Math.cos(a) * r), (float) (Math.sin(a) * r), in);
+        }
+        copy.recycle();
     }
 
     private static void draw(Canvas c, Bitmap b, float a) {
@@ -313,10 +372,9 @@ public class LockRenderer {
         p.setColor(color | 0xFF000000);
         p.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC_IN));
         c.drawRect(0, 0, out.getWidth(), out.getHeight(), p);
-        if (src.isMutable() && src != out && isTemp(src)) src.recycle();
+        if (src != out && isTemp(src)) src.recycle();
         return out;
     }
-    // las máscaras intermedias (shifted/ring) se marcan para reciclarlas
     private static final java.util.Set<Bitmap> temps = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
     private static boolean isTemp(Bitmap b) { return temps.remove(b); }
 
@@ -345,65 +403,119 @@ public class LockRenderer {
         return out;
     }
 
-    // ---------- dibujo de cada fotograma ----------
-    private final Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+    /** Widgets y atajos dibujados una vez en una imagen (se rehace cada minuto o si algo cambia). */
+    private void buildChrome() {
+        chromeTop = Math.round((WIDGETS_Y - 8) * u);
+        int ch = Math.max(1, H - chromeTop);
+        if (chrome == null || chrome.getWidth() != W || chrome.getHeight() != ch) {
+            if (chrome != null) chrome.recycle();
+            chrome = Bitmap.createBitmap(W, ch, Bitmap.Config.ARGB_8888);
+        } else chrome.eraseColor(Color.TRANSPARENT);
+        Canvas c = new Canvas(chrome);
+        c.translate(0, -chromeTop);
+        for (WidgetSpot w : widgetSpots()) drawWidget(c, w, 1f);
+        drawShortcut(c, prefs.left(), SC_L * u, scY() * u, SC_RAD * u, 1f);
+        drawShortcut(c, prefs.right(), SC_R * u, scY() * u, SC_RAD * u, 1f);
+    }
+
+    // ---------- dibujo de cada fotograma (solo pega capas) ----------
+    private final Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final Paint layerPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final Paint datePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint barPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Matrix tmpM = new Matrix();
+    private LightingColorFilter dimFilter;
+    private int dimFilterK = -1;
 
     /**
-     * dim: 0 normal, 1 reposo. tx/ty: inclinación -1..1. editing: modo edición (sin barra de abajo).
+     * dim: 0 normal, 1 reposo. tx/ty: inclinación -1..1. editing: modo edición.
+     * nc: 0..1 centro de notificaciones abierto (reloj pequeño y fondo difuminado).
      */
-    public void draw(Canvas c, float dim, float tx, float ty, boolean editing) {
-        if (bg == null || clockN == null) return;
+    public synchronized void draw(Canvas c, float dim, float tx, float ty, boolean editing, float nc) {
+        if (bg == null || clockN == null || chrome == null) return;
         boolean depthOn = prefs.depth() && cut != null;
-        float par = (!editing && depthOn) ? prefs.tilt3d() : 0;
+        float par = (!editing && depthOn && nc == 0) ? prefs.tilt3d() : 0;
         float pdx = tx * 16 * u * par, pdy = ty * 16 * u * par;
         float cdx = -tx * 7 * u * par, cdy = -ty * 7 * u * par;
         float ox = -(W * (PAR_ZOOM - 1) / 2f) + pdx, oy = -(H * (PAR_ZOOM - 1) / 2f) + pdy;
         float ui = 1 - dim, op = prefs.opacity();
 
-        // 1. fondo
+        // 1. fondo (y difuminado en el centro de notificaciones)
         c.drawBitmap(bg, ox, oy, bmpPaint);
+        if (nc > 0) {
+            layerPaint.setAlpha(Math.round(255 * nc));
+            float s = (float) W * PAR_ZOOM / sceneBlur.getWidth();
+            tmpM.setScale(s, s);
+            tmpM.postTranslate(ox, oy);
+            c.drawBitmap(sceneBlur, tmpM, layerPaint);
+            c.drawColor(Color.argb(Math.round(nc * 40), 0, 0, 0));
+        }
         if (dim > 0) c.drawColor(Color.argb(Math.round(dim * .93f * 255), 0, 0, 0));
 
-        // 2. fecha
-        Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
-        Fonts.ui(ctx, tp, 600);
-        tp.setTextSize(18 * u);
-        tp.setTextAlign(Paint.Align.CENTER);
+        // 2. candado abierto si Xiaomi ya te reconoció
+        if (unlockedHint && dim < .5f) drawPadlock(c, W / 2f, 34 * u, ui);
+
+        // 3. fecha
+        Fonts.ui(ctx, datePaint, 600);
+        datePaint.setTextSize(18 * u);
+        datePaint.setTextAlign(Paint.Align.CENTER);
         int dc = "solido".equals(prefs.look()) ? clockColor() : Color.WHITE;
-        tp.setColor((dc & 0x00FFFFFF) | (Math.round((.95f - dim * .5f) * 255) << 24));
-        tp.setShadowLayer(4 * u, 0, 1 * u, 0x40000000);
-        c.drawText(dateText(), W / 2f + cdx, (DATE_Y + 21) * u + cdy, tp);
+        datePaint.setColor((dc & 0x00FFFFFF) | (Math.round((.95f - dim * .5f) * 255) << 24));
+        datePaint.setShadowLayer(4 * u, 0, 1 * u, 0x40000000);
+        c.drawText(dateText(), W / 2f + cdx, (DATE_Y + 21) * u + cdy, datePaint);
 
-        // 3. reloj (normal y reposo mezclados)
-        Paint cp = new Paint(Paint.FILTER_BITMAP_FLAG);
-        cp.setAlpha(Math.round(255 * op * (1 - dim * .85f)));
-        c.drawBitmap(clockN, clockLeft + cdx, clockTop + cdy, cp);
+        // 4. reloj (se encoge arriba con el centro de notificaciones)
+        c.save();
+        if (nc > 0) {
+            float target = 64 * u / Math.max(1, clockN.getHeight());
+            float s = 1 + (Math.min(1, target) - 1) * nc;
+            c.scale(s, s, W / 2f, clockTop + 6 * u);
+        }
+        layerPaint.setAlpha(Math.round(255 * op * (1 - dim * .85f)));
+        c.drawBitmap(clockN, clockLeft + cdx, clockTop + cdy, layerPaint);
         if (dim > 0) {
-            cp.setAlpha(Math.round(255 * op * dim));
-            c.drawBitmap(clockD, clockLeft + cdx, clockTop + cdy, cp);
+            layerPaint.setAlpha(Math.round(255 * op * dim));
+            c.drawBitmap(clockD, clockLeft + cdx, clockTop + cdy, layerPaint);
+        }
+        c.restore();
+
+        // 5. recorte por delante (profundidad)
+        if (depthOn && nc < 1) {
+            int k = Math.round(255 * (1 - dim * .93f));
+            if (k != dimFilterK) { dimFilterK = k; dimFilter = k >= 255 ? null : new LightingColorFilter(Color.rgb(k, k, k), 0); }
+            layerPaint.setColorFilter(dimFilter);
+            layerPaint.setAlpha(Math.round(255 * (1 - nc)));
+            c.drawBitmap(cut, ox, oy, layerPaint);
+            layerPaint.setColorFilter(null);
         }
 
-        // 4. recorte por delante (profundidad)
-        if (depthOn) {
-            Paint kp = new Paint(Paint.FILTER_BITMAP_FLAG);
-            if (dim > 0) { int k = Math.round(255 * (1 - dim * .93f)); kp.setColorFilter(new LightingColorFilter(Color.rgb(k, k, k), 0)); }
-            c.drawBitmap(cut, ox, oy, kp);
-        }
-
-        // 5. widgets y atajos
+        // 6. widgets y atajos (ya dibujados)
         if (ui > .01f) {
-            c.save();
-            c.translate(cdx, cdy);
-            for (WidgetSpot w : widgetSpots()) drawWidget(c, w, ui);
-            c.restore();
-            drawShortcut(c, prefs.left(), SC_L * u, scY() * u, SC_RAD * u, ui);
-            drawShortcut(c, prefs.right(), SC_R * u, scY() * u, SC_RAD * u, ui);
+            layerPaint.setAlpha(Math.round(255 * ui * (1 - nc)));
+            if (nc < 1) c.drawBitmap(chrome, 0, chromeTop, layerPaint);
+            if (nc > 0) drawShortcutsOnly(c, nc * ui);
             if (!editing) {
-                Paint bar = new Paint(Paint.ANTI_ALIAS_FLAG);
-                bar.setColor(Color.argb(Math.round(.85f * ui * 255), 255, 255, 255));
-                c.drawRoundRect(W / 2f - 55 * u, H - 12 * u, W / 2f + 55 * u, H - 7 * u, 3 * u, 3 * u, bar);
+                barPaint.setColor(Color.argb(Math.round(.85f * ui * 255), 255, 255, 255));
+                c.drawRoundRect(W / 2f - 55 * u, H - 12 * u, W / 2f + 55 * u, H - 7 * u, 3 * u, 3 * u, barPaint);
             }
         }
+    }
+
+    /** Atajos sueltos (en el centro de notificaciones siguen visibles abajo). */
+    public void drawShortcutsOnly(Canvas c, float a) {
+        drawShortcut(c, prefs.left(), SC_L * u, scY() * u, SC_RAD * u, a);
+        drawShortcut(c, prefs.right(), SC_R * u, scY() * u, SC_RAD * u, a);
+    }
+
+    private void drawPadlock(Canvas c, float cx, float cy, float a) {
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setColor(Color.argb(Math.round(a * 230), 255, 255, 255));
+        c.drawRoundRect(cx - 6 * u, cy - 1 * u, cx + 6 * u, cy + 8 * u, 2 * u, 2 * u, p);
+        Paint s = new Paint(Paint.ANTI_ALIAS_FLAG);
+        s.setStyle(Paint.Style.STROKE);
+        s.setStrokeWidth(1.6f * u);
+        s.setColor(p.getColor());
+        c.drawArc(cx - 1 * u, cy - 9 * u, cx + 9 * u, cy + 1 * u, 180, 180, false, s);
     }
 
     // ---------- widgets ----------

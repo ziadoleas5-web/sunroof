@@ -57,7 +57,7 @@ public class EditorActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 28) getWindow().getAttributes().layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         FrameLayout root = new FrameLayout(this);
-        view = new LockScreenView(this);
+        view = new LockScreenView(this, true);
         view.editing = true;
         root.addView(view, new FrameLayout.LayoutParams(-1, -1));
         overlay = new FrameLayout(this);
@@ -67,11 +67,22 @@ public class EditorActivity extends Activity {
                 | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         view.post(this::rebuild);
+        // la foto que ya tenías también entra en "Fotos anteriores"
+        new Thread(() -> {
+            if (History.entries(this).isEmpty() && prefs.bgFile().exists()) { History.addCurrentBg(this); History.addCurrentCut(this); }
+        }).start();
     }
 
     @Override public void onBackPressed() { cancel(); }
 
     private void changed() { view.invalidate(); view.post(this::rebuild); }
+
+    // Mientras arrastras: reloj rápido (sin cristal). Al soltar: calidad completa.
+    private final android.os.Handler hd = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable settle = () -> { view.r.fast = false; view.invalidate(); rebuild(); };
+    private void live() { view.r.fast = true; view.invalidate(); hd.removeCallbacks(settle); hd.postDelayed(settle, 260); }
+
+    @Override protected void onDestroy() { hd.removeCallbacksAndMessages(null); view.r.fast = false; super.onDestroy(); }
 
     // ---------- capa de edición ----------
     private float u() { return view.getWidth() / 360f; }
@@ -141,7 +152,7 @@ public class EditorActivity extends Activity {
                         if (moved) {
                             float s = Math.max(.4f, Math.min(LockRenderer.maxStretch(prefs), s0 + dy / view.r.baseH()));
                             prefs.put("stretch", s);
-                            view.invalidate();
+                            live();
                         }
                         return true;
                     }
@@ -257,11 +268,11 @@ public class EditorActivity extends Activity {
         s.body.addView(grid);
 
         Fonts.F f = Fonts.ALL[prefs.font()];
-        s.label(f.variable ? "Grosor" : "Grosor (esta fuente tiene un solo grosor)");
-        if (f.variable) s.body.addView(Ui.slider(this, 50, 900, prefs.weight(), Color.WHITE, v -> { prefs.put("weight", Math.round(v)); view.invalidate(); }));
+        s.label("Grosor (muy fino ↔ muy gordo)");
+        s.body.addView(Ui.slider(this, 1, 1000, prefs.weight(), Color.WHITE, v -> { prefs.put("weight", Math.round(v)); live(); }));
         TextView hl = s.label("Altura: " + Math.round(prefs.stretch() * 100) + "% (también puedes arrastrar el reloj)");
         s.body.addView(Ui.slider(this, .4f, LockRenderer.maxStretch(prefs), prefs.stretch(), Color.WHITE, v -> {
-            prefs.put("stretch", v); hl.setText("Altura: " + Math.round(v * 100) + "% (también puedes arrastrar el reloj)"); changed();
+            prefs.put("stretch", v); hl.setText("Altura: " + Math.round(v * 100) + "% (también puedes arrastrar el reloj)"); live();
         }));
         TextView ol = s.label("Transparencia (transparente ↔ opaco): " + Math.round(prefs.opacity() * 100) + "%");
         s.body.addView(Ui.slider(this, .12f, 1f, prefs.opacity(), Color.WHITE, v -> {
@@ -274,7 +285,7 @@ public class EditorActivity extends Activity {
         s.body.addView(colorRow(s));
         s.label("Tono personalizado");
         s.body.addView(Ui.slider(this, 0, 360, 0, Color.WHITE, v -> {
-            prefs.put("color", Color.HSVToColor(new float[]{v, .35f, 1f})); view.invalidate();
+            prefs.put("color", Color.HSVToColor(new float[]{v, .35f, 1f})); live();
         }));
         s.setOnDismissListener(d -> rebuild());
         s.show();
@@ -349,6 +360,53 @@ public class EditorActivity extends Activity {
             prefs.put("depth", on); changed();
         }), true), Ui.mw(this, 8));
         s.label("Sube primero la foto normal y luego la misma foto con el fondo quitado (PNG transparente, por ejemplo de remove.bg o con «Quitar fondo» de la galería de Xiaomi).");
+        List<File> hist = History.entries(this);
+        if (!hist.isEmpty()) {
+            s.label("Fotos anteriores (toca para ponerla · mantén pulsada para borrarla)");
+            HorizontalScrollView hs = new HorizontalScrollView(this);
+            hs.setHorizontalScrollBarEnabled(false);
+            LinearLayout row = Ui.row(this);
+            for (File e : hist) {
+                FrameLayout cell = new FrameLayout(this);
+                ImageView iv = new ImageView(this);
+                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                iv.setImageBitmap(History.thumb(e));
+                iv.setBackground(Ui.round(0x22FFFFFF, Ui.dp(this, 12)));
+                iv.setClipToOutline(true);
+                cell.addView(iv, new FrameLayout.LayoutParams(-1, -1));
+                if (History.hasCut(e)) {
+                    TextView tag = Ui.text(this, "3D", 10, Color.WHITE, 700);
+                    tag.setBackground(Ui.round(0x99000000, Ui.dp(this, 8)));
+                    tag.setPadding(Ui.dp(this, 6), Ui.dp(this, 2), Ui.dp(this, 6), Ui.dp(this, 2));
+                    FrameLayout.LayoutParams tl = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+                    tl.setMargins(0, 0, Ui.dp(this, 5), Ui.dp(this, 5));
+                    cell.addView(tag, tl);
+                }
+                cell.setOnClickListener(v -> {
+                    s.dismiss();
+                    new Thread(() -> { History.restore(this, e); runOnUiThread(() -> { view.reload(); rebuild(); toast("Foto puesta"); }); }).start();
+                });
+                cell.setOnLongClickListener(v -> { History.delete(e); s.dismiss(); photoSheet(); return true; });
+                LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(Ui.dp(this, 62), Ui.dp(this, 128));
+                cl.rightMargin = Ui.dp(this, 8);
+                row.addView(cell, cl);
+            }
+            hs.addView(row);
+            s.body.addView(hs, Ui.mw(this, 8));
+        }
+        if (prefs.bgFile().exists()) s.item("✨ Mejorar calidad de la foto", false, v -> {
+            s.dismiss();
+            toast("Mejorando la foto… unos segundos");
+            int w = view.getWidth(), h = view.getHeight();
+            new Thread(() -> {
+                boolean ok = Enhance.run(prefs.bgFile(), false, w, h);
+                if (prefs.cutFile().exists()) Enhance.run(prefs.cutFile(), true, w, h);
+                runOnUiThread(() -> {
+                    toast(ok ? "Foto mejorada" : "No se pudo mejorar la foto");
+                    prefs.bumpImages(); view.reload(); rebuild();
+                });
+            }).start();
+        });
         if (prefs.bgFile().exists()) s.item("Quitar mis fotos", false, v -> {
             prefs.bgFile().delete(); prefs.cutFile().delete(); prefs.put("depth", false); prefs.bumpImages(); s.dismiss(); view.reload(); rebuild();
         });
@@ -363,7 +421,7 @@ public class EditorActivity extends Activity {
         s.body.addView(Ui.seg(this, new String[]{"burbuja", "color"}, new String[]{"Burbuja transparente", "Color del fondo"}, prefs.btn(), true,
                 v -> { prefs.put("btn", v); s.dismiss(); changed(); lookSheet(); }));
         s.label("Modo reposo");
-        s.body.addView(Ui.labeled(this, "Al encender la pantalla", "Empieza oscuro y se anima a normal", Ui.sw(this, prefs.dimWake(), (b, on) -> prefs.put("dimWake", on)), true));
+        s.body.addView(Ui.labeled(this, "Al encender la pantalla", "Oscuro, sin barra de arriba, hasta que la toques", Ui.sw(this, prefs.dimWake(), (b, on) -> prefs.put("dimWake", on)), true));
         s.body.addView(Ui.labeled(this, "Mientras carga", "Se queda encendido y oscuro", Ui.sw(this, prefs.dimCharge(), (b, on) -> prefs.put("dimCharge", on)), true));
         s.show();
     }
@@ -386,6 +444,7 @@ public class EditorActivity extends Activity {
         toast("Cargando foto…");
         new Thread(() -> {
             boolean ok = Images.importTo(this, uri, cut ? prefs.cutFile() : prefs.bgFile(), cut);
+            if (ok) { if (cut) History.addCurrentCut(this); else History.addCurrentBg(this); }
             runOnUiThread(() -> {
                 if (!ok) { toast("No se pudo cargar la foto"); return; }
                 if (cut) {

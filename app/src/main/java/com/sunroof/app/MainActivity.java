@@ -41,6 +41,7 @@ public class MainActivity extends Activity {
             {"camara", "Cámara y linterna", "Para los atajos de abajo"},
             {"llamadas", "Teléfono y llamadas", "Para el atajo de teléfono"},
             {"notif", "Notificaciones", "Aviso de que Sunroof está activo"},
+            {"notifacc", "Acceso a notificaciones", "Para verlas en la pantalla de bloqueo, como en el iPhone"},
             {"bluetooth", "Bluetooth", "Para la batería de tus audífonos"},
             {"autostart", "Inicio automático", "Que siga funcionando al reiniciar"},
             {"bateria", "Batería sin restricciones", "Que Xiaomi no la cierre"},
@@ -192,6 +193,7 @@ public class MainActivity extends Activity {
             case "camara": return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
             case "llamadas": return checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED;
             case "notif": return ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).areNotificationsEnabled();
+            case "notifacc": return NotifService.enabled(this);
             case "bluetooth": return Build.VERSION.SDK_INT < 31 || checkSelfPermission("android.permission.BLUETOOTH_CONNECT") == PackageManager.PERMISSION_GRANTED;
             case "autostart": return prefs.flag("ok_autostart");
             case "bateria": return ((PowerManager) getSystemService(POWER_SERVICE)).isIgnoringBatteryOptimizations(getPackageName());
@@ -217,6 +219,10 @@ public class MainActivity extends Activity {
             case "notif":
                 if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 3);
                 else open(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, pkg));
+                break;
+            case "notifacc":
+                open(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"));
+                toast("Busca Sunroof en la lista y actívalo");
                 break;
             case "bluetooth": if (Build.VERSION.SDK_INT >= 31) requestPermissions(new String[]{"android.permission.BLUETOOTH_CONNECT"}, 4); break;
             case "autostart": {
@@ -247,7 +253,7 @@ public class MainActivity extends Activity {
     // ---------- Personalizar ----------
     private void buildCustomize(LinearLayout c) {
         title(c, "Personalizar", "Así se ve ahora tu pantalla de bloqueo.", false);
-        preview = new LockScreenView(this);
+        preview = new LockScreenView(this, false);
         preview.r.battery = 82;
         preview.setOutlineProvider(new ViewOutlineProvider() {
             @Override public void getOutline(View v, Outline o) { o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), Ui.dp(MainActivity.this, 28)); }
@@ -292,9 +298,9 @@ public class MainActivity extends Activity {
         title(c, "Ajustes", "Cómo funciona Sunroof en tu teléfono.", false);
         LinearLayout a = Ui.card(this);
         a.addView(Ui.text(this, "Desbloqueo", 16, Ui.INK, 700));
-        a.addView(Ui.labeled(this, "Reconocimiento facial", "Animación de la cara al deslizar hacia arriba",
+        a.addView(Ui.labeled(this, "Face ID", "Animación al deslizar hacia arriba para abrir",
                 Ui.sw(this, prefs.faceUnlock(), (b, v) -> prefs.put("face", v)), false));
-        a.addView(Ui.text(this, "La cara la reconoce el desbloqueo facial de tu Xiaomi (actívalo en Ajustes › Contraseñas y seguridad). Sunroof pone la animación encima; si en 5 segundos no te reconoce, sale tu PIN o patrón de Xiaomi.", 12, Ui.MUTED, 400), Ui.mw(this, 4));
+        a.addView(Ui.text(this, "La cara la reconoce el desbloqueo facial de tu Xiaomi (actívalo en Ajustes › Contraseñas y seguridad). Sunroof pone la animación encima; si en 5 segundos no te reconoce, sale tu PIN, patrón o huella de Xiaomi. Si te desbloqueas con la huella, sale un candado abierto arriba y al deslizar se abre directo.", 12, Ui.MUTED, 400), Ui.mw(this, 4));
         c.addView(a, Ui.mw(this, 16));
 
         LinearLayout d = Ui.card(this);
@@ -309,7 +315,7 @@ public class MainActivity extends Activity {
         s.addView(Ui.slider(this, .3f, 1, prefs.bright(), 0xFFE0A800, v -> prefs.put("bright", v)));
         s.addView(Ui.labeled(this, "Botones y widgets", null, null, false));
         s.addView(Ui.seg(this, new String[]{"burbuja", "color"}, new String[]{"Burbuja", "Del fondo"}, prefs.btn(), false, v -> { prefs.put("btn", v); show(tab); }));
-        s.addView(Ui.labeled(this, "Reposo al encender", "Empieza oscuro y se anima a normal", Ui.sw(this, prefs.dimWake(), (b, v) -> prefs.put("dimWake", v)), false), Ui.mw(this, 6));
+        s.addView(Ui.labeled(this, "Reposo al encender", "Oscuro, sin barra de arriba, hasta que la toques", Ui.sw(this, prefs.dimWake(), (b, v) -> prefs.put("dimWake", v)), false), Ui.mw(this, 6));
         s.addView(Ui.labeled(this, "Reposo mientras carga", "Se queda encendido y oscuro", Ui.sw(this, prefs.dimCharge(), (b, v) -> prefs.put("dimCharge", v)), false));
         c.addView(s, Ui.mw(this, 14));
 
